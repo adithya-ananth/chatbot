@@ -1,128 +1,151 @@
 """Language Model (LLM) management and text generation.
 
 This module handles model loading, initialization, and text generation
-using Hugging Face transformers.
+using vLLM for high-throughput concurrent inference.
 """
 
 import os
+import importlib
+import asyncio
+from uuid import uuid4
+from typing import Any, AsyncIterator, Optional
+
 import torch
-import transformers
-from typing import Tuple, Dict, Any, Optional
-from transformers import (
-    AutoTokenizer,
-    AutoModelForCausalLM,
-    BitsAndBytesConfig,
-    pipeline as hf_pipeline,
-)
 
 from ..config import Config
 
 
 class LLMManager:
-    """Manages the language model, tokenizer, and generation pipeline.
+    """Manages the language model and generation engine.
     
     This class handles the initialization and configuration of the LLM,
     including device management, quantization options, and text generation.
     
     Attributes:
         model_name: Name of the model to load.
-        tokenizer: The tokenizer for the model.
-        model: The loaded language model.
-        pipeline: The text generation pipeline.
+        engine: The initialized vLLM engine.
     """
     
     def __init__(
         self,
         model_name: Optional[str] = None,
         use_quantization: bool = False,
-        quantization_config: Optional[BitsAndBytesConfig] = None,
+        quantization_config: Optional[Any] = None,
     ) -> None:
         """Initialize the LLM manager.
         
         Args:
             model_name: Name of the model to load. Defaults to Config.model_name.
-            use_quantization: Whether to use quantization for model loading.
-            quantization_config: Custom quantization configuration.
+            use_quantization: Reserved for backward compatibility. Ignored by vLLM.
+            quantization_config: Reserved for backward compatibility. Ignored by vLLM.
         """
         self.model_name = model_name or Config.model_name
         
         # Set CUDA memory configuration
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = Config.pytorch_cuda_alloc_conf
-        torch.cuda.empty_cache()
-        
-        # Initialize tokenizer and model
-        self.tokenizer, self.model = self._load_model(
-            use_quantization=use_quantization,
-            quantization_config=quantization_config,
-        )
-        
-        # Create generation pipeline
-        self.pipeline = self._create_pipeline()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if use_quantization or quantization_config is not None:
+            print("Note: Quantization arguments are ignored when using vLLM.")
+
+        self.engine = self._load_engine()
         
         print(f"LLM initialized on device: {Config.get_device()}")
-    
-    def _load_model(
-        self,
-        use_quantization: bool = False,
-        quantization_config: Optional[BitsAndBytesConfig] = None,
-    ) -> Tuple[AutoTokenizer, AutoModelForCausalLM]:
-        """Load the tokenizer and model.
-        
-        Args:
-            use_quantization: Whether to use quantization.
-            quantization_config: Custom quantization configuration.
-            
-        Returns:
-            Tuple of (tokenizer, model).
-        """
-        # Load tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        
-        # Load model configuration
-        model_config = transformers.AutoConfig.from_pretrained(
-            self.model_name,
+
+    def _load_engine(self) -> Any:
+        """Load and configure the vLLM async engine."""
+        if not torch.cuda.is_available():
+            raise RuntimeError("vLLM requires CUDA. No GPU device was detected.")
+
+        try:
+            vllm_module = importlib.import_module("vllm")
+            AsyncEngineArgs = getattr(vllm_module, "AsyncEngineArgs")
+            AsyncLLMEngine = getattr(vllm_module, "AsyncLLMEngine")
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "vLLM is not installed. Install it with: pip install vllm==0.7.2"
+            ) from exc
+
+        tensor_parallel_size = max(1, torch.cuda.device_count())
+        gpu_memory_utilization = float(
+            os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.90")
+        )
+
+        engine_args = AsyncEngineArgs(
+            model=self.model_name,
             trust_remote_code=True,
-            max_new_tokens=Config.max_new_tokens,
+            dtype="float16",
+            tensor_parallel_size=tensor_parallel_size,
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_model_len=Config.max_length,
         )
-        
-        # Prepare quantization config if needed
-        q_config = None
-        if use_quantization:
-            if quantization_config is None:
-                q_config = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_compute_dtype=torch.bfloat16,
-                    bnb_4bit_quant_type="nf4",
-                )
-            else:
-                q_config = quantization_config
-        
-        # Load model
-        model = AutoModelForCausalLM.from_pretrained(
-            self.model_name,
-            config=model_config,
-            quantization_config=q_config,
-            device_map="auto",
-            torch_dtype=torch.float16,
+        return AsyncLLMEngine.from_engine_args(engine_args)
+
+    async def stream_generate_response(
+        self,
+        prompt: str,
+        max_length: Optional[int] = None,
+        temperature: Optional[float] = None,
+        do_sample: bool = True,
+        top_k: int = 10,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        """Stream generated text chunks for a prompt."""
+        max_tokens = max_length or Config.max_new_tokens
+        temperature = temperature if temperature is not None else Config.temperature
+
+        if not do_sample:
+            temperature = 0.0
+            top_k = -1
+
+        vllm_module = importlib.import_module("vllm")
+        SamplingParams = getattr(vllm_module, "SamplingParams")
+
+        sampling_params = SamplingParams(
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=kwargs.pop("top_p", 0.95),
+            stop=kwargs.pop("stop", None),
         )
-        
-        return tokenizer, model
-    
-    def _create_pipeline(self) -> hf_pipeline:
-        """Create the text generation pipeline.
-        
-        Returns:
-            Configured text generation pipeline.
-        """
-        pipeline = hf_pipeline(
-            "text-generation",
-            model=self.model,
-            tokenizer=self.tokenizer,
-            torch_dtype=torch.float16,
-            max_length=512,
-            device_map="auto",
-        )
-        return pipeline
+
+        request_id = str(uuid4())
+        result_stream = self.engine.generate(prompt, sampling_params, request_id)
+
+        previous_text = ""
+        async for request_output in result_stream:
+            if not request_output.outputs:
+                continue
+
+            current_text = request_output.outputs[0].text
+            delta = current_text[len(previous_text):]
+            previous_text = current_text
+
+            if delta:
+                yield delta
+
+    async def _generate_response_async(
+        self,
+        prompt: str,
+        max_length: Optional[int] = None,
+        temperature: Optional[float] = None,
+        do_sample: bool = True,
+        top_k: int = 10,
+        **kwargs: Any,
+    ) -> str:
+        """Generate a full response string asynchronously."""
+        chunks = []
+        async for chunk in self.stream_generate_response(
+            prompt=prompt,
+            max_length=max_length,
+            temperature=temperature,
+            do_sample=do_sample,
+            top_k=top_k,
+            **kwargs,
+        ):
+            chunks.append(chunk)
+        return "".join(chunks)
     
     def generate(
         self,
@@ -146,20 +169,19 @@ class LLMManager:
         Returns:
             Generated text string.
         """
-        max_length = max_length or Config.max_length
-        temperature = temperature or Config.temperature
-        
-        response = self.pipeline(
-            prompt,
-            max_length=max_length,
-            do_sample=do_sample,
-            temperature=temperature,
-            top_k=top_k,
-            eos_token_id=self.tokenizer.eos_token_id,
-            **kwargs,
+        generated = asyncio.run(
+            self._generate_response_async(
+                prompt=prompt,
+                max_length=max_length,
+                temperature=temperature,
+                do_sample=do_sample,
+                top_k=top_k,
+                **kwargs,
+            )
         )
-        
-        return response[0]['generated_text']
+
+        # Keep backward-compatible behavior with the previous HF pipeline output.
+        return f"{prompt}{generated}"
     
     def generate_response(
         self,
@@ -177,12 +199,11 @@ class LLMManager:
         Returns:
             Generated response text (without the original prompt).
         """
-        generated_text = self.generate(
-            prompt=prompt,
-            max_length=max_length,
-            temperature=temperature,
+        response = asyncio.run(
+            self._generate_response_async(
+                prompt=prompt,
+                max_length=max_length,
+                temperature=temperature,
+            )
         )
-        
-        # Extract only the generated part (remove the prompt)
-        response = generated_text[len(prompt):].strip()
-        return response
+        return response.strip()

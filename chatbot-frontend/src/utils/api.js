@@ -16,8 +16,8 @@ const axiosInstance = axios.create({
  */
 export const sendMessage = async (message) => {
   try {
-    // Match the FastAPI endpoint and Pydantic Query model
-    const response = await axiosInstance.post('/chat', {
+    // Backward-compatible non-stream endpoint
+    const response = await axiosInstance.post('/chat_sync', {
       question: message,
     });
 
@@ -88,6 +88,124 @@ export const sendMessage = async (message) => {
         message: 'Error setting up request'
       };
     }
+  }
+};
+
+/**
+ * Send a message to the chatbot API and stream token responses via SSE.
+ * @param {string} message - The user message
+ * @param {(chunk: string) => void} onToken - Callback invoked for each token chunk
+ * @returns {Promise<Object>} - Object containing final response and status
+ */
+export const sendMessageStream = async (message, onToken) => {
+  const fallbackToSync = async (fallbackReason, status = null) => {
+    console.warn(`SSE unavailable (${fallbackReason}). Falling back to /chat_sync.`);
+
+    const syncResponse = await sendMessage(message);
+
+    if (syncResponse.success && syncResponse.data && onToken) {
+      onToken(syncResponse.data);
+    }
+
+    return {
+      ...syncResponse,
+      status: syncResponse.status ?? status,
+      message: syncResponse.success
+        ? 'Stream unavailable; served by /chat_sync'
+        : syncResponse.message,
+    };
+  };
+
+  try {
+    const response = await fetch(`${API_BASE_URL}/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ question: message }),
+    });
+
+    if (!response.ok) {
+      return fallbackToSync(`HTTP ${response.status}`, response.status);
+    }
+
+    if (!response.body) {
+      return fallbackToSync('no response body', response.status);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResponse = '';
+
+    const parseEventBlock = (block) => {
+      const lines = block.split('\n');
+      let eventName = 'message';
+      const dataParts = [];
+
+      lines.forEach((line) => {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataParts.push(line.slice(5).trim());
+        }
+      });
+
+      return {
+        event: eventName,
+        data: dataParts.join('\n'),
+      };
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() || '';
+
+      blocks.forEach((block) => {
+        if (!block.trim()) return;
+
+        const evt = parseEventBlock(block);
+
+        if (evt.event === 'token') {
+          finalResponse += evt.data;
+          if (onToken) onToken(evt.data);
+        }
+
+        if (evt.event === 'done') {
+          try {
+            const parsed = JSON.parse(evt.data);
+            if (parsed.response) {
+              finalResponse = parsed.response;
+            }
+          } catch (e) {
+            // Ignore malformed done payload and keep accumulated response.
+          }
+        }
+
+        if (evt.event === 'error') {
+          try {
+            const parsed = JSON.parse(evt.data);
+            throw new Error(parsed.message || 'Streaming failed.');
+          } catch (e) {
+            throw new Error(e.message || 'Streaming failed.');
+          }
+        }
+      });
+    }
+
+    return {
+      success: true,
+      status: response.status,
+      data: finalResponse,
+      message: 'Message streamed successfully',
+    };
+  } catch (error) {
+    console.error('Stream API Error:', error);
+    return fallbackToSync(error.message || 'stream failure');
   }
 };
 

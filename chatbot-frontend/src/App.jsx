@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import './App.css';
 import ChatContainer from './components/ChatContainer';
 import { saveToLocalStorage, loadFromLocalStorage } from './utils/localStorage';
-import { sendMessage } from './utils/api';
+import { sendMessageStream } from './utils/api';
 
 function App() {
   const [messages, setMessages] = useState([]);
@@ -37,42 +37,58 @@ function App() {
       timestamp: new Date().toLocaleTimeString()
     };
 
-    setMessages(prev => [...prev, newUserMessage]);
+    const botMessageId = Date.now() + 1;
+    const botPlaceholder = {
+      id: botMessageId,
+      text: '',
+      sender: 'bot',
+      timestamp: new Date().toLocaleTimeString()
+    };
+
+    setMessages(prev => [...prev, newUserMessage, botPlaceholder]);
 
     setLoading(true);
 
     try {
-      // Call API with success code checking
-      const apiResponse = await sendMessage(userMessage);
+      const apiResponse = await sendMessageStream(userMessage, (chunk) => {
+        setMessages((prev) => prev.map((message) => {
+          if (message.id !== botMessageId) return message;
 
-      let botMessageText;
+          return {
+            ...message,
+            text: `${message.text}${chunk}`,
+          };
+        }));
+      });
+
       if (apiResponse.success) {
-        // Success: use the response data
-        botMessageText = apiResponse.data;
+        if (!apiResponse.data) {
+          setMessages((prev) => prev.map((message) => {
+            if (message.id !== botMessageId) return message;
+            return { ...message, text: 'I could not process your request.' };
+          }));
+        }
         console.log(`✅ API Success: ${apiResponse.status} - ${apiResponse.message}`);
       } else {
-        // API returned error status
-        botMessageText = `❌ API Error (${apiResponse.status}): ${apiResponse.message}`;
+        const statusLabel = apiResponse.status ? ` (${apiResponse.status})` : '';
+        const errorText = `❌ API Error${statusLabel}: ${apiResponse.message}`;
+
+        setMessages((prev) => prev.map((message) => {
+          if (message.id !== botMessageId) return message;
+          return { ...message, text: errorText };
+        }));
+
         console.error(`API Error: ${apiResponse.status} - ${apiResponse.message}`);
       }
-
-      const botMessage = {
-        id: Date.now() + 1,
-        text: botMessageText,
-        sender: 'bot',
-        timestamp: new Date().toLocaleTimeString()
-      };
-
-      setMessages(prev => [...prev, botMessage]);
     } catch (error) {
-      // Network or unexpected errors
-      const errorMessage = {
-        id: Date.now() + 1,
-        text: 'Sorry, I could not process your request. Please try again.',
-        sender: 'bot',
-        timestamp: new Date().toLocaleTimeString()
-      };
-      setMessages(prev => [...prev, errorMessage]);
+      setMessages((prev) => prev.map((message) => {
+        if (message.id !== botMessageId) return message;
+        return {
+          ...message,
+          text: 'Sorry, I could not process your request. Please try again.',
+        };
+      }));
+
       console.error('Error sending message:', error);
     } finally {
       setLoading(false);

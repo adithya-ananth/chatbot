@@ -41,16 +41,6 @@ function ChatContainer({ messages, loading, language, chatEndRef }) {
         ))
       )}
       
-      {loading && (
-        <div className="message bot">
-          <div className="loading-bubble">
-            <div className="dot"></div>
-            <div className="dot"></div>
-            <div className="dot"></div>
-          </div>
-        </div>
-      )}
-      
       <div ref={chatEndRef} />
     </div>
   );

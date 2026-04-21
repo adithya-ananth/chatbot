@@ -4,7 +4,8 @@ This module coordinates the RAG pipeline: retrieving relevant context
 from the vector database and generating responses using the LLM.
 """
 
-from typing import Optional
+import asyncio
+from typing import AsyncIterator, Optional
 
 from .llm import LLMManager
 from .database import VectorDatabase
@@ -73,12 +74,7 @@ Answer:"""
         """
         # Step 1: Retrieve relevant context
         context = self.vector_db.retrieve(query=user_query, top_k=top_k)
-        
-        # Step 2: Construct prompt with context
-        prompt = self.system_prompt.format(
-            context=context,
-            query=user_query,
-        )
+        prompt = self._build_prompt(context=context, user_query=user_query)
         
         # Step 3: Generate response
         response = self.llm_manager.generate_response(
@@ -88,6 +84,33 @@ Answer:"""
         )
         
         return response
+
+    async def stream_query(
+        self,
+        user_query: str,
+        top_k: Optional[int] = None,
+        max_length: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> AsyncIterator[str]:
+        """Stream a response token-by-token for a user query."""
+        # Run retrieval in a worker thread to avoid blocking the event loop.
+        context = await asyncio.to_thread(
+            self.vector_db.retrieve,
+            query=user_query,
+            top_k=top_k,
+        )
+        prompt = self._build_prompt(context=context, user_query=user_query)
+
+        async for token in self.llm_manager.stream_generate_response(
+            prompt=prompt,
+            max_length=max_length,
+            temperature=temperature,
+        ):
+            yield token
+
+    def _build_prompt(self, context: str, user_query: str) -> str:
+        """Build the final instruction prompt for generation."""
+        return self.system_prompt.format(context=context, query=user_query)
     
     def chat(self, user_query: str) -> str:
         """Alias for query method for conversational interface.

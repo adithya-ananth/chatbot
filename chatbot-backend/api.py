@@ -1,7 +1,10 @@
-from fastapi import FastAPI, HTTPException
+import json
+
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+from sse_starlette.sse import EventSourceResponse
 
 # Import your RAG components
 from src.core.llm import LLMManager
@@ -78,23 +81,59 @@ def ingest_email(data: EmailData):
 
 #  Chatbot endpoint
 @app.post("/chat")
-def chat(query: Query):
+async def chat(query: Query, request: Request):
     global rag_system
-    
-    # Check if the models finished loading during startup
+
     if rag_system is None:
         raise HTTPException(status_code=503, detail="AI Models are still loading or failed to load. Please try again in a moment.")
 
+    async def event_generator():
+        try:
+            print(f"Thinking about: {query.question}")
+            generated_chunks = []
+
+            async for token in rag_system.stream_query(query.question):
+                if await request.is_disconnected():
+                    break
+
+                generated_chunks.append(token)
+                yield {
+                    "event": "token",
+                    "data": token,
+                }
+
+            yield {
+                "event": "done",
+                "data": json.dumps({"status": "success", "response": "".join(generated_chunks)}),
+            }
+        except Exception as e:
+            print(f" Error during generation: {e}")
+            yield {
+                "event": "error",
+                "data": json.dumps({"status": "error", "message": str(e)}),
+            }
+
+    return EventSourceResponse(event_generator())
+
+
+@app.post("/chat_sync")
+def chat_sync(query: Query):
+    """Backward-compatible JSON chat endpoint for clients not using SSE."""
+    global rag_system
+
+    if rag_system is None:
+        raise HTTPException(
+            status_code=503,
+            detail="AI Models are still loading or failed to load. Please try again in a moment.",
+        )
+
     try:
-        print(f"Thinking about: {query.question}")
-        
-        # Pass the user's question to your actual RAG model
+        print(f"[sync] Thinking about: {query.question}")
         bot_reply = rag_system.query(query.question)
-        
         return {
             "response": bot_reply,
-            "status": "success"
+            "status": "success",
         }
     except Exception as e:
-        print(f" Error during generation: {e}")
+        print(f" [sync] Error during generation: {e}")
         raise HTTPException(status_code=500, detail=str(e))
