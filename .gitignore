@@ -1,0 +1,20 @@
+.env
+.env.*
+
+# Ignore the persistent database directories and files
+/db/
+/modules/db/
+chroma.sqlite3
+*.pickle
+
+venv/
+env/
+.venv/
+.env_dir/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+__pycache__/
