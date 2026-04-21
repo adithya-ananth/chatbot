@@ -1,7 +1,9 @@
 import axios from 'axios';
 
-// Replace with your actual API endpoint
-const API_BASE_URL = process.env.REACT_APP_API_URL;
+// Default to the FastAPI backend used by this workspace.
+// Supports legacy values like http://localhost:5000/api by stripping /api.
+const rawApiBaseUrl = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+const API_BASE_URL = rawApiBaseUrl.replace(/\/?api\/?$/, '').replace(/\/$/, '');
 
 // Create an axios instance with default config
 const axiosInstance = axios.create({
@@ -165,8 +167,8 @@ export const sendMessageStream = async (message, onToken) => {
       const blocks = buffer.split('\n\n');
       buffer = blocks.pop() || '';
 
-      blocks.forEach((block) => {
-        if (!block.trim()) return;
+      for (const block of blocks) {
+        if (!block.trim()) continue;
 
         const evt = parseEventBlock(block);
 
@@ -194,7 +196,7 @@ export const sendMessageStream = async (message, onToken) => {
             throw new Error(e.message || 'Streaming failed.');
           }
         }
-      });
+      }
     }
 
     return {
